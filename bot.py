@@ -3,14 +3,14 @@ import contextlib
 import hashlib
 import html
 import io
+import json
 import logging
 import secrets
-import signal
 from datetime import datetime, timezone
 from urllib.parse import quote
 
 import aiohttp
-from aiohttp import web
+import uvicorn
 from PIL import Image, ImageColor
 from telegram import BotCommand, Update
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as KB
@@ -133,7 +133,7 @@ async def deliver(update, context, data):
 
 async def make_art(update, context, data, prompt):
     uid, msg = update.effective_user.id, update.effective_message
-    if not (C.CF_ACCOUNT_ID and C.CF_API_TOKEN):
+    if not (C.POLLINATIONS_API_KEY or (C.CF_ACCOUNT_ID and C.CF_API_TOKEN)):
         return await reply(update, "⚠️ AI art abhi configured nahi hai.")
     if not data or len(data.encode()) > 300:
         return await reply(update, "❌ AI art ke liye 1-300 bytes ka link/text do: /art LINK")
@@ -142,7 +142,8 @@ async def make_art(update, context, data, prompt):
         return await reply(update, "⏳ Aaj ki AI art limit khatam. /premium dekho.")
     wait = await reply(update, "🎨 AI art ban rahi hai...")
     try:
-        art = await qr.ai_art(context.bot_data["http"], C.CF_ACCOUNT_ID, C.CF_API_TOKEN, prompt)
+        art = await qr.ai_art(context.bot_data["http"], prompt, C.POLLINATIONS_API_KEY,
+                              C.CF_ACCOUNT_ID, C.CF_API_TOKEN)
         png = await asyncio.to_thread(qr.blend_art, data, art)
         if png is None:
             await db.refund(uid, "ai_used")
@@ -422,50 +423,83 @@ def build():
     return app
 
 
-async def main():
-    app = build()
-    async with app, aiohttp.ClientSession() as http:
-        app.bot_data["http"] = http
+async def resolve_channels(bot):
+    """Build each force-join link; skip channels the bot cannot see so users are not locked out."""
+    ready = []
+    for chat, link in C.CHANNELS:
+        try:
+            info = await bot.get_chat(chat)
+            if not link:
+                link = (f"https://t.me/{info.username}" if info.username else
+                        info.invite_link or (await bot.create_chat_invite_link(chat)).invite_link)
+            ready.append((chat, link))
+        except TelegramError as e:
+            log.warning("FORCE-JOIN OFF for %s: make the bot admin there, then restart (%s)", chat, e)
+    C.CHANNELS[:] = ready
+
+
+SECRET = hashlib.sha256(C.BOT_TOKEN.encode()).hexdigest()
+STATE = {}
+
+
+@contextlib.asynccontextmanager
+async def running():
+    tg = build()
+    async with tg, aiohttp.ClientSession() as http:
+        tg.bot_data["http"] = http
         await db.init()
-        await app.bot.set_my_commands([BotCommand(c, d) for c, d in (
+        await resolve_channels(tg.bot)
+        await tg.bot.set_my_commands([BotCommand(c, d) for c, d in (
             ("start", "Main menu"), ("styles", "QR styles"), ("art", "AI art QR"),
             ("color", "Custom colours"), ("me", "Dashboard"), ("refer", "Refer and earn"),
             ("redeem", "Redeem code"), ("premium", "Premium"))])
-        await app.start()
-        runner = None
-        if C.URL:  # Render: webhook + health page
-            secret = hashlib.sha256(C.BOT_TOKEN.encode()).hexdigest()
-
-            async def hook(request):
-                if request.headers.get("X-Telegram-Bot-Api-Secret-Token") != secret:
-                    return web.Response(status=403)
-                await app.update_queue.put(Update.de_json(await request.json(), app.bot))
-                return web.Response()
-
-            async def health(_):
-                return web.Response(text="OK")
-
-            server = web.Application()
-            server.add_routes([web.get("/", health), web.post("/telegram", hook)])
-            runner = web.AppRunner(server)
-            await runner.setup()
-            await web.TCPSite(runner, "0.0.0.0", C.PORT).start()
-            await app.bot.set_webhook(f"{C.URL}/telegram", secret_token=secret, allowed_updates=ALLOWED)
-        else:  # local: polling
-            await app.updater.start_polling(allowed_updates=ALLOWED)
+        await tg.start()
+        if C.URL:  # Render
+            await tg.bot.set_webhook(f"{C.URL}/telegram", secret_token=SECRET, allowed_updates=ALLOWED)
+        else:  # local
+            await tg.updater.start_polling(allowed_updates=ALLOWED)
         log.info("Bot started (%s)", "webhook" if C.URL else "polling")
-        stop = asyncio.Event()
-        with contextlib.suppress(NotImplementedError):  # Windows
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                asyncio.get_running_loop().add_signal_handler(sig, stop.set)
-        await stop.wait()
-        if app.updater.running:
-            await app.updater.stop()
-        await app.stop()
-        if runner:
-            await runner.cleanup()
-        await db.close()
+        try:
+            yield tg
+        finally:
+            if tg.updater.running:
+                await tg.updater.stop()
+            await tg.stop()
+            await db.close()
+
+
+async def app(scope, receive, send):
+    """ASGI entry point, so both `uvicorn bot:app` and `python bot.py` work."""
+    if scope["type"] == "lifespan":
+        await receive()
+        try:
+            async with running() as STATE["tg"]:
+                await send({"type": "lifespan.startup.complete"})
+                await receive()
+        except Exception as e:
+            log.exception("Startup failed")
+            await send({"type": "lifespan.startup.failed", "message": str(e)})
+            return
+        await send({"type": "lifespan.shutdown.complete"})
+        return
+    if scope["type"] != "http":
+        return
+    body, more = b"", True
+    while more:
+        message = await receive()
+        body += message.get("body", b"")
+        more = message.get("more_body", False)
+    status = 200
+    if scope["path"] == "/telegram" and scope["method"] == "POST":
+        if dict(scope["headers"]).get(b"x-telegram-bot-api-secret-token", b"") != SECRET.encode():
+            status = 403
+        else:
+            tg = STATE["tg"]
+            await tg.update_queue.put(Update.de_json(json.loads(body), tg.bot))
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"text/plain")]})
+    await send({"type": "http.response.body", "body": b"OK"})
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    uvicorn.run(app, host="0.0.0.0", port=C.PORT)

@@ -15,16 +15,19 @@ def _db_url(url):
 
 def _channel(s):
     chat, _, link = s.partition("|")
-    link = link or f"https://t.me/{chat.lstrip('@')}"
-    return (int(chat) if chat.lstrip("-").isdigit() else chat), link
+    chat = chat.strip().replace("https://t.me/", "@")
+    if chat.lstrip("-").isdigit():
+        return int(chat), link
+    return "@" + chat.lstrip("@"), link
 
 
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
-DATABASE_URL = _db_url(os.environ["DATABASE_URL"].strip())
+DATABASE_URL = _db_url(os.getenv("DATABASE_URL", "").strip())  # empty = temporary database
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
-CHANNELS = [_channel(c.strip()) for c in os.getenv("FORCE_CHANNELS", "").split(",") if c.strip()]
+CHANNELS = [_channel(c.strip()) for c in (os.getenv("FORCE_CHANNELS") or os.getenv("FORCE_CHANNELS_ID", "")).split(",") if c.strip()]
 CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip()
 CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
 URL = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBHOOK_URL") or "").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 

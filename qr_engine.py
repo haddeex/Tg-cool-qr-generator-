@@ -136,16 +136,26 @@ def blend_art(data, art):
     return None
 
 
-async def ai_art(session, account, token, prompt):
-    url = (f"https://api.cloudflare.com/client/v4/accounts/{account}"
-           "/ai/run/@cf/black-forest-labs/flux-1-schnell")
-    async with session.post(url, headers={"Authorization": f"Bearer {token}"},
-                            json={"prompt": prompt[:1500], "steps": 4},
-                            timeout=aiohttp.ClientTimeout(total=90)) as resp:
-        body = await resp.json(content_type=None)
-    if not body.get("success"):
-        raise RuntimeError(str(body.get("errors"))[:300])
-    return Image.open(io.BytesIO(base64.b64decode(body["result"]["image"]))).convert("RGB")
+async def ai_art(session, prompt, pollinations_key="", cf_account="", cf_token=""):
+    """Pollinations if its key is set, otherwise Cloudflare Workers AI."""
+    timeout = aiohttp.ClientTimeout(total=120)
+    if pollinations_key:
+        url = f"https://gen.pollinations.ai/image/{quote(prompt[:800], safe='')}?width=1024&height=1024"
+        async with session.get(url, headers={"Authorization": f"Bearer {pollinations_key}"},
+                               timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Pollinations {resp.status}: {(await resp.text())[:300]}")
+            raw = await resp.read()
+    else:
+        url = (f"https://api.cloudflare.com/client/v4/accounts/{cf_account}"
+               "/ai/run/@cf/black-forest-labs/flux-1-schnell")
+        async with session.post(url, headers={"Authorization": f"Bearer {cf_token}"},
+                                json={"prompt": prompt[:1500], "steps": 4}, timeout=timeout) as resp:
+            body = await resp.json(content_type=None)
+        if not body.get("success"):
+            raise RuntimeError(str(body.get("errors"))[:300])
+        raw = base64.b64decode(body["result"]["image"])
+    return Image.open(io.BytesIO(raw)).convert("RGB")
 
 
 def build_payload(kind, parts):

@@ -11,5 +11,6 @@ services:
       - {key: ADMIN_IDS, sync: false}
       - {key: DATABASE_URL, sync: false}
       - {key: FORCE_CHANNELS, sync: false}
+      - {key: POLLINATIONS_API_KEY, sync: false}
       - {key: CF_ACCOUNT_ID, sync: false}
       - {key: CF_API_TOKEN, sync: false}

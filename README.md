@@ -44,6 +44,14 @@ Local polling mode deployed webhook hata deta hai, isliye test ke liye alag bot 
 Free service 15 min idle pe so jaati hai (pehla reply ~1 min late). UptimeRobot ya cron-job.org pe
 `https://YOUR-APP.onrender.com/` ko har 10 min ping karo. 750 free hours/month ek service ke liye kaafi hain.
 
+## Start command
+`python bot.py` and `uvicorn bot:app --host 0.0.0.0 --port $PORT` both work.
+
+## Database and AI notes
+Without `DATABASE_URL` the bot uses a **temporary** database: users, premium, codes and referrals
+are erased on every restart or redeploy. Set a Neon URL for permanent data.
+`POLLINATIONS_API_KEY` (if set) is used for AI art instead of Cloudflare.
+
 ## Commands
 User: `/start /styles /art /color /me /refer /redeem /premium`
 QR types: `/wifi /upi /vcard /wa /email /sms /phone /geo` (bina data likhe bhejo to format dikhega)

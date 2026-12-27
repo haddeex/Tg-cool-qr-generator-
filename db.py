@@ -1,10 +1,12 @@
+import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
 
 import config as C
 
-pool = None
+pool = temp_server = None
 IST = timezone(timedelta(hours=5, minutes=30))
 
 SCHEMA = """
@@ -29,8 +31,14 @@ def today():
 
 
 async def init():
-    global pool
-    pool = await asyncpg.create_pool(C.DATABASE_URL, min_size=0, max_size=5,
+    global pool, temp_server
+    dsn = C.DATABASE_URL
+    if not dsn:
+        import pgserver
+        logging.getLogger("qrbot").warning("DATABASE_URL not set: TEMPORARY database, data is lost on restart")
+        temp_server = await asyncio.to_thread(pgserver.get_server, "/tmp/qrbot-pg")
+        dsn = temp_server.get_uri()
+    pool = await asyncpg.create_pool(dsn, min_size=0, max_size=5,
                                      statement_cache_size=0, max_inactive_connection_lifetime=60)
     await pool.execute(SCHEMA)
 
