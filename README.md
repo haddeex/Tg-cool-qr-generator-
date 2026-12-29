@@ -52,6 +52,11 @@ Without `DATABASE_URL` the bot uses a **temporary** database: users, premium, co
 are erased on every restart or redeploy. Set a Neon URL for permanent data.
 `POLLINATIONS_API_KEY` (if set) is used for AI art instead of Cloudflare.
 
+## Business card and posters
+`/card` (step by step, or `/card Name | Designation | Company | Phone | Email | Website`): front, back and
+print-ready PDF with a save-contact QR. `/standee`, `/wificard`, `/poster`: A6 posters. `/bulk`: up to 20 QR in a ZIP.
+Fonts: Poppins (OFL, see `fonts/OFL.txt`).
+
 ## Commands
 User: `/start /styles /art /color /me /refer /redeem /premium`
 QR types: `/wifi /upi /vcard /wa /email /sms /phone /geo` (bina data likhe bhejo to format dikhega)

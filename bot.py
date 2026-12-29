@@ -5,7 +5,9 @@ import html
 import io
 import json
 import logging
+import re
 import secrets
+import zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -19,6 +21,7 @@ from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           Defaults, MessageHandler, TypeHandler, filters)
 
+import cards
 import config as C
 import db
 import qr_engine as qr
@@ -39,11 +42,16 @@ HELP = {
              "💎 Custom prompt: /art https://yoursite.com | golden dragon in clouds",
     "h_scan": "🔍 QR ya barcode ki photo bhejo, main decode kar dunga.\n"
               "💎 Logo QR: image bhejo, caption: logo https://yoursite.com",
+    "h_poster": "🖨 <b>Printable Posters</b> (A6, PDF)\n/standee name@bank | Shop Name | amount (optional)\n"
+                "/wificard WiFi Name | password\n/poster Heading | link | Title\n\n"
+                "💎 Bulk QR: /bulk likho, phir har nayi line pe ek link (max 20)",
 }
+CARD_FIELDS = ("Naam", "Designation", "Company", "Phone", "Email", "Website")
 
 
 def menu():
-    return KB([[B("🎨 Styles", callback_data="styles"), B("✨ AI Art", callback_data="h_art")],
+    return KB([[B("💼 Business Card", callback_data="card"), B("🖨 Posters", callback_data="h_poster")],
+               [B("🎨 Styles", callback_data="styles"), B("✨ AI Art", callback_data="h_art")],
                [B("🧩 QR Types", callback_data="h_types"), B("🔍 Scan", callback_data="h_scan")],
                [B("📊 Dashboard", callback_data="me"), B("🎁 Refer", callback_data="refer")],
                [B("💎 Premium", callback_data="premium"),
@@ -160,6 +168,7 @@ async def make_art(update, context, data, prompt):
 
 # ---------- user screens ----------
 async def start(update, context):
+    context.user_data.pop("wizard", None)
     name = html.escape(update.effective_user.first_name)
     await reply(update, f"👋 Hi <b>{name}</b>!\n\n⚡ <b>AI QR Generator Bot</b>\n"
                         f"Text ya link bhejo, QR ready.\n\n{FOOTER}", reply_markup=menu())
@@ -196,7 +205,7 @@ async def refer(update, context):
 
 async def premium_info(update, context):
     await reply(update, f"💎 <b>Premium</b>\n• {C.PREMIUM_QR} QR aur {C.PREMIUM_AI} AI art roz\n"
-                        "• Saare styles, custom colours, logo QR\n• Custom AI prompt, HD file\n\n"
+                        "• Saare styles, custom colours, logo QR\n• Premium card designs, card logo, bulk QR\n• Custom AI prompt, HD file\n\n"
                         f"Code hai? /redeem CODE\nContact: {C.DEVELOPER}\nFree mein pane ke liye /refer")
 
 
@@ -246,7 +255,146 @@ async def typed(update, context):
     await deliver(update, context, qr.build_payload(kind, parts[1].split("|")))
 
 
+# ---------- business cards, posters, bulk ----------
+def card_prompt(step):
+    return f"💼 ({step + 1}/6) <b>{CARD_FIELDS[step]}</b> bhejo.\nSkip: -   |   Band karna: /cancel"
+
+
+def clean_card(values):
+    values = [v.strip()[:60] for v in values]
+    return (["" if v == "-" else v for v in values] + [""] * 6)[:6]
+
+
+def theme_buttons(prefix):
+    return KB([[B(("💎 " if t[4] else "") + n.title(), callback_data=f"{prefix}:{n}")]
+               for n, t in cards.THEMES.items()])
+
+
+async def card_start(update, context):
+    context.user_data["wizard"] = []
+    await reply(update, card_prompt(0) + "\n💎 Logo chahiye to kisi bhi step pe logo photo bhej do.")
+
+
+async def choose_card(update, context, info):
+    context.user_data.pop("wizard", None)
+    if not info[0]:
+        return await reply(update, "❌ Naam zaroori hai. /card")
+    context.user_data["card"] = info
+    await reply(update, "🎨 Card design choose karo:", reply_markup=theme_buttons("c"))
+
+
+async def card_cmd(update, context):
+    parts = update.message.text.split(maxsplit=1)
+    if len(parts) > 1:
+        return await choose_card(update, context, clean_card(parts[1].split("|")))
+    await card_start(update, context)
+
+
+async def cancel(update, context):
+    for key in ("wizard", "logo", "card"):
+        context.user_data.pop(key, None)
+    await reply(update, "❎ Cancel ho gaya.")
+
+
+async def quota(update, theme):
+    """Check the premium lock and take one QR from today's quota."""
+    uid = update.effective_user.id
+    premium = is_premium(await db.get(uid))
+    if cards.THEMES[theme][4] and not premium:
+        await reply(update, "💎 Ye Premium design hai. /premium")
+        return None
+    if not await db.use(uid, "qr_used", C.PREMIUM_QR if premium else C.FREE_QR):
+        await reply(update, "⏳ Aaj ki limit khatam. /premium ya /refer dekho.")
+        return None
+    return "premium" if premium else "free"
+
+
+async def make_card(update, context, theme):
+    info, msg = context.user_data.get("card"), update.effective_message
+    if not info:
+        return await reply(update, "Session expire ho gaya, /card se dobara banao.")
+    plan = await quota(update, theme)
+    if not plan:
+        return
+    logo = context.user_data.get("logo") if plan == "premium" else None
+    front, back = await asyncio.to_thread(cards.card, info, theme, logo)
+    await msg.reply_photo(cards.png(front), caption="💼 Front")
+    await msg.reply_photo(cards.png(back), caption=f"Back\n{FOOTER}")
+    await msg.reply_document(cards.pdf(front, back), filename="business-card.pdf",
+                             caption="🖨 Print-ready: 3.5×2 inch, 300 DPI")
+    await db.add_history(update.effective_user.id, "Business card")
+
+
+async def poster_cmd(update, context):
+    parts = update.message.text.split(maxsplit=1)
+    cmd = parts[0][1:].split("@")[0].lower()
+    values = [v.strip()[:200] for v in parts[1].split("|")] if len(parts) > 1 else []
+    a, b, c = (values + ["", "", ""])[:3]
+    if not a or (cmd == "poster" and not b):
+        return await reply(update, HELP["h_poster"])
+    if cmd == "standee":
+        if "@" not in a or (c and not re.fullmatch(r"\d+(\.\d{1,2})?", c)):
+            return await reply(update, "❌ UPI ID name@bank jaisi ho aur amount sirf number.")
+        args = ("SCAN & PAY", qr.build_payload("upi", [a, b, c]), b or a,
+                a + (f"  •  ₹{c}" if c else ""), "Kisi bhi UPI app se scan karo")
+    elif cmd == "wificard":
+        args = ("FREE WI-FI", qr.build_payload("wifi", [a, b, "WPA" if b else "nopass"]), a,
+                f"Password: {b}" if b else "No password", "Phone camera se scan karke connect karo")
+    else:
+        args = (a, b, c, "", "Scan with your phone camera")
+    if len(args[1].encode()) > 500:
+        return await reply(update, "❌ Data bahut lamba hai.")
+    context.user_data["poster"] = args
+    await reply(update, "🎨 Poster design choose karo:", reply_markup=theme_buttons("p"))
+
+
+async def make_poster(update, context, theme):
+    args, msg = context.user_data.get("poster"), update.effective_message
+    if not args:
+        return await reply(update, "Session expire ho gaya, command dobara bhejo.")
+    if not await quota(update, theme):
+        return
+    img = await asyncio.to_thread(cards.poster, *args, theme)
+    await msg.reply_photo(cards.png(img), caption=FOOTER)
+    await msg.reply_document(cards.pdf(img), filename="poster.pdf", caption="🖨 A6, 300 DPI")
+    await db.add_history(update.effective_user.id, "Poster")
+
+
+async def bulk(update, context):
+    uid = update.effective_user.id
+    row = await db.get(uid)
+    if not is_premium(row):
+        return await reply(update, "💎 Bulk QR Premium feature hai. /premium")
+    head, *rest = update.message.text.split("\n")
+    lines = [x.strip() for x in head.split(maxsplit=1)[1:] + rest if x.strip()][:20]
+    if not lines:
+        return await reply(update, HELP["h_poster"])
+    buf, made = io.BytesIO(), 0
+    with zipfile.ZipFile(buf, "w") as archive:
+        for i, data in enumerate(lines, 1):
+            if len(data.encode()) > 1000:
+                continue
+            if not await db.use(uid, "qr_used", C.PREMIUM_QR):
+                break
+            png = await asyncio.to_thread(qr.make_qr, data, row["style"], row["fg"], row["bg"])
+            archive.writestr(f"qr-{i:02}.png", png)
+            made += 1
+    if not made:
+        return await reply(update, "❌ Koi QR nahi bana (limit ya data check karo).")
+    await update.message.reply_document(buf.getvalue(), filename="bulk-qr.zip",
+                                        caption=f"📦 {made}/{len(lines)} QR\n{FOOTER}")
+
+
 async def text(update, context):
+    values = context.user_data.get("wizard")
+    if values is not None:
+        answer = update.message.text.strip()
+        if not values and answer == "-":
+            return await reply(update, "Naam zaroori hai.")
+        values.append(answer)
+        if len(values) < len(CARD_FIELDS):
+            return await reply(update, card_prompt(len(values)))
+        return await choose_card(update, context, clean_card(values))
     await deliver(update, context, update.message.text)
 
 
@@ -264,7 +412,18 @@ async def image(update, context):
     except Exception:
         return await reply(update, "❌ Image read nahi ho payi.")
     first, _, data = (msg.caption or "").strip().partition(" ")
-    if first.lower().lstrip("/") == "logo" and data:
+    word, values = first.lower().lstrip("/"), context.user_data.get("wizard")
+    if word == "card" or (values is not None and not msg.caption):
+        if not is_premium(await db.get(uid)):
+            await reply(update, "💎 Card logo Premium feature hai.")
+        else:
+            img.thumbnail((600, 600))
+            context.user_data["logo"] = img.convert("RGBA")
+            await reply(update, "✅ Logo add ho gaya.")
+        if word == "card" and data:
+            return await choose_card(update, context, clean_card(data.split("|")))
+        return await reply(update, card_prompt(len(values)) if values is not None else "Ab /card bhejo.")
+    if word == "logo" and data:
         row = await db.get(uid)
         if not is_premium(row):
             return await reply(update, "💎 Logo QR Premium feature hai.")
@@ -296,7 +455,11 @@ async def button(update, context):
         return await reply(update, f"✅ Style set: {arg}. Ab text bhejo.")
     if action == "a" and arg in qr.ART_PRESETS:
         return await make_art(update, context, context.user_data.get("art", ""), qr.ART_PRESETS[arg])
-    screens = {"check": start, "styles": styles, "me": dashboard, "refer": refer, "premium": premium_info}
+    if action == "c" and arg in cards.THEMES:
+        return await make_card(update, context, arg)
+    if action == "p" and arg in cards.THEMES:
+        return await make_poster(update, context, arg)
+    screens = {"card": card_start, "check": start, "styles": styles, "me": dashboard, "refer": refer, "premium": premium_info}
     if action in screens:
         return await screens[action](update, context)
     if action in HELP:
@@ -411,11 +574,13 @@ def build():
     app.add_handler(TypeHandler(Update, gate), group=-1)
     commands = {"start": start, "help": start, "styles": styles, "me": dashboard, "refer": refer,
                 "premium": premium_info, "color": color, "art": art_cmd, "redeem": redeem,
+                "card": card_cmd, "cancel": cancel, "bulk": bulk,
                 "admin": admin, "gencode": gencode, "codes": codes, "broadcast": broadcast}
     for name, fn in commands.items():
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler(["delcode", "addprem", "delprem", "ban", "unban"], manage))
     app.add_handler(CommandHandler(list(TYPES), typed))
+    app.add_handler(CommandHandler(["standee", "wificard", "poster"], poster_cmd))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, image))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text))
@@ -450,7 +615,9 @@ async def running():
         await db.init()
         await resolve_channels(tg.bot)
         await tg.bot.set_my_commands([BotCommand(c, d) for c, d in (
-            ("start", "Main menu"), ("styles", "QR styles"), ("art", "AI art QR"),
+            ("start", "Main menu"), ("card", "Business card"), ("standee", "UPI scan and pay poster"),
+            ("wificard", "WiFi poster"), ("poster", "Custom QR poster"), ("bulk", "Bulk QR"), ("cancel", "Cancel"),
+            ("styles", "QR styles"), ("art", "AI art QR"),
             ("color", "Custom colours"), ("me", "Dashboard"), ("refer", "Refer and earn"),
             ("redeem", "Redeem code"), ("premium", "Premium"))])
         await tg.start()
